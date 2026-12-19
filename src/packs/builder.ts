@@ -5,8 +5,10 @@ import {
 	copyFileSync,
 	existsSync,
 	linkSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
 	rmSync,
@@ -20,15 +22,7 @@ import { createGzip } from "node:zlib";
 import { dirname, join, relative, resolve } from "node:path";
 import { SandboxError, toSandboxError } from "../errors.ts";
 import { sha256Hex } from "../canonical.ts";
-import {
-	BASE_IMAGES,
-	DEBIAN_SNAPSHOT,
-	baseImageFor,
-	listPackSpecs,
-	packSpecFor,
-	type BaseImageSpec,
-	type PackSpec,
-} from "./spec.ts";
+import { DEBIAN_SNAPSHOT, baseImageFor, packSpecFor, type BaseImageSpec, type PackSpec } from "./spec.ts";
 
 const FETCH_TIMEOUT_MS = 10 * 60_000;
 const OCI_IMAGE_MANIFEST = "application/vnd.oci.image.manifest.v1+json";
@@ -293,6 +287,47 @@ function copyOrLink(source: string, destination: string): void {
 	}
 }
 
+const MERGED_USR_PATHS: ReadonlyArray<readonly [string, string]> = [
+	["bin", "usr/bin"],
+	["sbin", "usr/sbin"],
+	["lib", "usr/lib"],
+	["lib64", "usr/lib64"],
+];
+
+function mergeInto(source: string, destination: string): void {
+	if (!existsSync(destination)) {
+		mkdirSync(dirname(destination), { recursive: true });
+		renameSync(source, destination);
+		return;
+	}
+	const sourceStat = lstatSync(source);
+	const destinationStat = lstatSync(destination);
+	if (sourceStat.isDirectory() && destinationStat.isDirectory()) {
+		for (const entry of readdirSync(source)) {
+			mergeInto(join(source, entry), join(destination, entry));
+		}
+		rmSync(source, { recursive: true, force: true });
+		return;
+	}
+	rmSync(destination, { recursive: true, force: true });
+	renameSync(source, destination);
+}
+
+/**
+ * Debian packages still install into /bin, /sbin, /lib, /lib64 even though the
+ * base image uses usrmerge symlinks (bin -> usr/bin, ...). Extracting a package
+ * creates real directories there, which would mask the base symlinks and hide
+ * base files such as /bin/sh. Fold those paths into /usr instead.
+ */
+function mergeUsrMergePaths(root: string): void {
+	for (const [sourceName, targetName] of MERGED_USR_PATHS) {
+		const source = join(root, sourceName);
+		if (!existsSync(source)) continue;
+		if (!lstatSync(source).isDirectory()) continue;
+		mergeInto(source, join(root, targetName));
+	}
+}
+
 export interface PackBuilderOptions {
 	/** Root for cached downloads, blobs, and pack records. */
 	storeDir: string;
@@ -525,6 +560,7 @@ export class PackBuilder {
 			const debPath = await this.downloadPinned(url, pkg.sha256);
 			await this.extractDeb(root, debPath);
 		}
+		mergeUsrMergePaths(root);
 	}
 
 	private async extractDeb(root: string, debPath: string): Promise<void> {
@@ -635,7 +671,7 @@ export class PackBuilder {
 	}
 
 	/** Ensure the pinned base manifest + blobs are in the store; returns manifest and config. */
-	async ensureBase(baseId: string): Promise<{ base: BaseImageSpec; manifest: BaseManifest; config: BaseConfig }> {
+	async ensureBase(baseId: string): Promise<{ manifest: BaseManifest; config: BaseConfig }> {
 		const base = baseImageFor(baseId);
 		return await this.singleFlight(`base:${base.id}`, async () => {
 			const token = await this.registryToken(base.repository);
@@ -665,7 +701,7 @@ export class PackBuilder {
 			const configPath = await this.downloadBlob(manifest.config, { base });
 			const config = JSON.parse(readFileSync(configPath, "utf8")) as BaseConfig;
 			for (const layer of manifest.layers) await this.downloadBlob(layer, { base });
-			return { base, manifest, config };
+			return { manifest, config };
 		});
 	}
 
@@ -768,11 +804,4 @@ export class PackBuilder {
 			throw toSandboxError(error, "Could not compose sandbox image");
 		}
 	}
-
-	/** Test hook: ensure all pack specs resolve and list their hashes. */
-	listPacks(): Array<{ name: string; hash: string }> {
-		return listPackSpecs().map((spec) => ({ name: spec.name, hash: spec.hash }));
-	}
 }
-
-export const TEST_BASE_IMAGES = BASE_IMAGES;

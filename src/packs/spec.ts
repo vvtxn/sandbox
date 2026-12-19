@@ -63,6 +63,9 @@ export interface PackFileSpec {
 	mode?: number;
 }
 
+/** Bump when layer construction changes so cached packs are rebuilt. */
+export const PACK_BUILDER_VERSION = 2;
+
 export interface PackSpecInput {
 	name: string;
 	description: string;
@@ -91,7 +94,9 @@ function resolvePack(input: PackSpecInput): PackSpec {
 		...(input.executables?.length ? { executables: [...input.executables].sort() } : {}),
 		...(input.env ? { env: { ...input.env } } : {}),
 	};
-	const hash = sha256Hex(canonicalJson({ version: 1, debian: DEBIAN_SNAPSHOT, pack: normalized }));
+	const hash = sha256Hex(
+		canonicalJson({ version: 1, builder: PACK_BUILDER_VERSION, debian: DEBIAN_SNAPSHOT, pack: normalized }),
+	);
 	return { version: 1, ...normalized, hash };
 }
 
