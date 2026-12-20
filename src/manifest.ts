@@ -14,6 +14,8 @@ export interface SandboxManifest {
 	scope: string;
 	/** Host path mounted for the workspace (for status/projection). */
 	workspacePath: string;
+	/** Session (thread) that owns this box, when it is not a shared pool box. */
+	sessionId?: string;
 	sandboxName: string;
 	runtime: { kind: string; version: string };
 	definition: SandboxDefinition;
@@ -97,6 +99,7 @@ function parseManifest(raw: unknown): SandboxManifest {
 		ownerId: requireString(value.ownerId, "ownerId"),
 		scope: requireString(value.scope, "scope"),
 		workspacePath: typeof value.workspacePath === "string" ? value.workspacePath : "",
+		...(typeof value.sessionId === "string" && value.sessionId ? { sessionId: value.sessionId } : {}),
 		sandboxName: requireString(value.sandboxName, "sandboxName"),
 		runtime:
 			typeof value.runtime === "object" && value.runtime !== null

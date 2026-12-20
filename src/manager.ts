@@ -379,9 +379,15 @@ export class SandboxManagerImpl implements SandboxManager {
 			if (signal?.aborted) throw new SandboxError({ message: "Sandbox acquisition was cancelled" });
 			const bindings = resolveMountBindings(spec);
 			const requestedResources = spec.definition.resources;
-			const candidate = this.findFreeBox(spec.ownerId, spec.scope, spec.definition, bindings, requestedResources);
-			const resources =
-				candidate && this.resident.has(candidate.boxId) ? candidate.resources : requestedResources;
+			const candidate = this.findFreeBox(
+				spec.ownerId,
+				spec.scope,
+				spec.sessionId,
+				spec.definition,
+				bindings,
+				requestedResources,
+			);
+			const resources = candidate ? candidate.resources : requestedResources;
 			const boxId = candidate?.boxId ?? this.nextBoxId();
 
 			const grant = await this.waitForGrant({
@@ -440,31 +446,44 @@ export class SandboxManagerImpl implements SandboxManager {
 		manifest: SandboxManifest,
 		ownerId: string,
 		scope: string,
+		sessionId: string | undefined,
 		definition: SandboxDefinition,
 		bindings: Record<string, string>,
 		resources: SandboxResources,
 	): boolean {
 		if (manifest.ownerId !== ownerId || manifest.scope !== scope) return false;
+		// Session-owned boxes only ever return to their own session; pooled
+		// (standalone) boxes only match callers that did not name a session.
+		if (manifest.sessionId !== sessionId) return false;
 		if (definitionHash(manifest.definition) !== definitionHash(definition)) return false;
 		if (canonicalJson(manifest.mounts) !== canonicalJson(bindings)) return false;
-		if (!sameResources(manifest.resources, resources)) return false;
+		// A session remote keeps its live resize across runs; only its initial
+		// definition resources matter when creating a fresh box.
+		if (sessionId === undefined && !sameResources(manifest.resources, resources)) return false;
 		return true;
 	}
 
 	private findFreeBox(
 		ownerId: string,
 		scope: string,
+		sessionId: string | undefined,
 		definition: SandboxDefinition,
 		bindings: Record<string, string>,
 		resources: SandboxResources,
 	): SandboxManifest | null {
 		let best: SandboxManifest | null = null;
 		for (const manifest of this.store.list()) {
-			if (!this.manifestMatches(manifest, ownerId, scope, definition, bindings, resources)) continue;
+			if (!this.manifestMatches(manifest, ownerId, scope, sessionId, definition, bindings, resources)) continue;
 			if (manifest.state === "error") continue;
 			const resident = this.resident.get(manifest.boxId);
 			if (resident && (resident.leases > 0 || resident.stopping || resident.state === "starting")) continue;
-			if (!best || manifest.lastUsedAt < best.lastUsedAt) best = manifest;
+			if (sessionId !== undefined) {
+				// A thread has at most one live remote; prefer the most recently
+				// used box if an older definition left a second manifest behind.
+				if (!best || manifest.lastUsedAt > best.lastUsedAt) best = manifest;
+			} else if (!best || manifest.lastUsedAt < best.lastUsedAt) {
+				best = manifest;
+			}
 		}
 		return best;
 	}
@@ -566,6 +585,7 @@ export class SandboxManagerImpl implements SandboxManager {
 				const free = this.findFreeResident(
 					pending.ownerId,
 					pending.scope,
+					pending.spec.sessionId,
 					pending.boxId,
 					pending.requestedDefinition,
 					bindings,
@@ -619,6 +639,7 @@ export class SandboxManagerImpl implements SandboxManager {
 	private findFreeResident(
 		ownerId: string,
 		scope: string,
+		sessionId: string | undefined,
 		excludeBoxId: string,
 		definition: SandboxDefinition,
 		bindings: Record<string, string>,
@@ -629,7 +650,7 @@ export class SandboxManagerImpl implements SandboxManager {
 			if (resident.leases > 0 || resident.stopping || resident.state === "starting") continue;
 			const manifest = this.store.load(resident.boxId);
 			if (!manifest || manifest.state === "error") continue;
-			if (!this.manifestMatches(manifest, ownerId, scope, definition, bindings, resources)) continue;
+			if (!this.manifestMatches(manifest, ownerId, scope, sessionId, definition, bindings, resources)) continue;
 			return resident;
 		}
 		return null;
@@ -749,6 +770,7 @@ export class SandboxManagerImpl implements SandboxManager {
 				ownerId: spec.ownerId,
 				scope: spec.scope,
 				workspacePath,
+				...(spec.sessionId ? { sessionId: spec.sessionId } : {}),
 				sandboxName: sandboxNameFor(this.config.dataDir, boxId),
 				runtime: { kind: this.runtime.kind, version: MICROSANDBOX_VERSION },
 				definition: spec.definition,
@@ -961,6 +983,7 @@ export class SandboxManagerImpl implements SandboxManager {
 			ownerId: manifest.ownerId,
 			scope: manifest.scope,
 			workspace: manifest.workspacePath,
+			...(manifest.sessionId ? { sessionId: manifest.sessionId } : {}),
 			state,
 			definition: manifest.definition,
 			resources: manifest.resources,

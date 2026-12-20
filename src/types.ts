@@ -55,6 +55,8 @@ export interface SandboxStatus {
 	scope: string;
 	/** Host path mounted as the workspace root, when declared. */
 	workspace: string;
+	/** Session (thread) that owns this box, when it is dedicated rather than pooled. */
+	sessionId?: string;
 	state: SandboxState;
 	definition: SandboxDefinition;
 	/** Current allocation; may differ from the definition after a live resize. */
